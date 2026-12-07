@@ -1,0 +1,59 @@
+--- a/server.py
++++ b/server.py
+@@ -19,6 +19,7 @@
+ import secrets
+ import signal
+ import subprocess
++import threading
+ import time
+ from pathlib import Path
+ 
+@@ -318,16 +319,47 @@
+     @functools.wraps(fn)
+     def wrapper(*args, **kwargs):
+         print(f"[tool] {fn.__name__} {str(kwargs)[:120]}", flush=True)
++        call_id = secrets.token_hex(6)
++        activity(id=call_id, tool=fn.__name__, phase="start", args=_short_args(kwargs))
+         try:
+-            return fn(*args, **kwargs)
++            result = fn(*args, **kwargs)
+         except (ValueError, OSError, re.error) as exc:
+             msg = f"{type(exc).__name__}: {exc}"
+             if not FULL:
+                 msg = msg.replace(ROOT, SANDBOX_PATH)
++            activity(id=call_id, tool=fn.__name__, phase="end", ok=False, preview=msg[:2000])
+             raise ToolError(msg) from exc
++        except Exception as exc:
++            activity(id=call_id, tool=fn.__name__, phase="end", ok=False, preview=repr(exc)[:2000])
++            raise
++        activity(id=call_id, tool=fn.__name__, phase="end", ok=True, preview=str(result)[:2000])
++        return result
+     return wrapper
+ 
+ 
++# Activity log: one JSON line per tool call start/end, tailed by neon-acp (https://github.com/Wizhill05/neon-acp)
++# to show the model's tool calls live in an ACP client. Lives in STATE_DIR, which the model can't see.
++ACTIVITY_LOG = STATE_DIR / "activity.jsonl"
++ACTIVITY_MAX = 5 * 1024 * 1024
++_activity_lock = threading.Lock()
++
++
++def _short_args(kwargs: dict) -> dict:
++    return {k: (v[:4000] if isinstance(v, str) else v) for k, v in kwargs.items()}
++
++
++def activity(**rec) -> None:
++    rec["ts"] = time.time()
++    try:
++        with _activity_lock:
++            if ACTIVITY_LOG.exists() and ACTIVITY_LOG.stat().st_size > ACTIVITY_MAX:
++                ACTIVITY_LOG.replace(ACTIVITY_LOG.with_suffix(".jsonl.1"))
++            with open(ACTIVITY_LOG, "a") as f:
++                f.write(json.dumps(rec) + "\n")
++    except OSError:
++        pass
++
++
+ READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
+ WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+ 
