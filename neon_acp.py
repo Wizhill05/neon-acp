@@ -6,8 +6,10 @@ against the session's cwd; progress lines become thought chunks, Gemini's MCP to
 (tailed from fatypc's activity log) become tool-call rows, and the answer becomes the reply.
 See https://github.com/Wizhill05/fatypc.
 
-First prompt in a session opens a fresh Gemini chat (--new); follow-ups reuse it while its
-follow-up window is open. session/cancel kills the running ask-gemini.
+Each prompt opens a fresh one-shot Gemini chat and closes its Chrome tab when the turn ends.
+Follow-ups get pointers to the session's earlier question/answer files for context. With
+NEON_ACP_WINDOW > 0 the old behaviour returns: the chat stays open and takes follow-ups for that
+many minutes. session/cancel kills the running ask-gemini.
 """
 import asyncio
 import json
@@ -16,7 +18,10 @@ import re
 import shutil
 import signal
 import sys
+import subprocess
+import urllib.request
 import uuid
+import hashlib
 from pathlib import Path
 
 ASK = os.environ.get("NEON_ACP_ASK") or shutil.which("ask-gemini") or "/usr/local/bin/ask-gemini"
@@ -25,7 +30,9 @@ ASK = os.environ.get("NEON_ACP_ASK") or shutil.which("ask-gemini") or "/usr/loca
 # fatypc writes STATE_DIR/activity.jsonl; STATE_DIR defaults to <fatypc checkout>/state.
 ACTIVITY = Path(os.environ.get("NEON_ACP_ACTIVITY") or Path.home() / "fatypc/state/activity.jsonl")
 TIMEOUT = os.environ.get("NEON_ACP_TIMEOUT", "3600")
-WINDOW = os.environ.get("NEON_ACP_WINDOW", "10")
+WINDOW = os.environ.get("NEON_ACP_WINDOW", "0")
+BROWSER = os.environ.get("NEON_ACP_BROWSER", "agent-browser")
+CDP_PORT = os.environ.get("NEON_ACP_CDP_PORT") or os.environ.get("GEMINI_CDP_PORT") or "9226"
 STATE_DIR = Path(os.environ.get("NEON_ACP_STATE", str(Path.home() / ".cache/neon-acp")))
 SESS_DIR = STATE_DIR / "sessions"
 ACTIVE_DIR = Path(os.environ.get("NEON_ACP_ACTIVE", str(Path.home() / ".cache/neon-acp/active")))
@@ -45,7 +52,8 @@ KIND = {"read_file": "read", "list_files": "search", "search": "search", "write_
 
 out_lock = asyncio.Lock()
 sessions: dict[str, dict] = {}
-SAVED = ("cwd", "model", "started", "chat")
+SAVED = ("cwd", "model", "started", "chat", "qids")
+HISTORY_KEEP = 6
 
 
 def debug(msg: str) -> None:
@@ -113,6 +121,43 @@ def prompt_text(blocks: list) -> str:
 
 SCOPE_NOTE = ("(Follow this question's own instructions about changing files; they replace any "
               "earlier question's limits in this session.)\n\n")
+
+
+def history_note(s: dict) -> str:
+    qids = (s.get("qids") or [])[-HISTORY_KEEP:]
+    if not qids:
+        return ""
+    d = Path(s["cwd"]) / ".gemini"
+    files = ", ".join(f"{d}/questions/{q}.md + {d}/answers/{q}.md" for q in qids)
+    return ("(This is a follow-up in an ongoing conversation. Earlier questions and your answers, "
+            f"oldest first: {files}. Read the ones you need for context with read_file before answering.)\n\n")
+
+
+def close_tab(s: dict) -> None:
+    """Close the Gemini tab this turn opened (one-shot mode), so tabs don't pile up in Chrome."""
+    env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    m = re.search(r"/app/([0-9a-f]+)", s.get("chat") or "")
+    if m:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{CDP_PORT}/json"
+            tabs = json.load(opener.open(f"{base}/list", timeout=3))
+            hits = [t for t in tabs if t.get("type") == "page" and f"/app/{m.group(1)}" in t.get("url", "")]
+            for t in hits:
+                opener.open(f"{base}/close/{t['id']}", timeout=3).read()
+            if hits:
+                debug(f"closed {len(hits)} tab(s) for {m.group(0)}")
+                return
+        except (OSError, ValueError) as e:
+            debug(f"close tab via CDP: {e}")
+    # No chat id yet (failed or cancelled early): close ask-gemini's pinned tab for this folder.
+    session = "gb-" + hashlib.sha1(str(Path(s["cwd"]).resolve()).encode()).hexdigest()[:8]
+    try:
+        subprocess.run([BROWSER, "--session", session, "--cdp", CDP_PORT, "--pin-tab", "tab", "close"],
+                       capture_output=True, timeout=30, cwd="/tmp", env=env)
+        debug(f"closed pinned tab of {session}")
+    except (OSError, subprocess.SubprocessError) as e:
+        debug(f"close tab via agent-browser: {e}")
 
 
 def tool_title(rec: dict) -> tuple[str, list]:
@@ -246,7 +291,7 @@ async def run_prompt(sid: str, text: str) -> str:
     s = sessions[sid]
     argv = [ASK, "-C", s["cwd"], "--model", s["model"], "--task", "--window", WINDOW,
             "--timeout", TIMEOUT]
-    if not s["started"]:
+    if not s["started"] or WINDOW == "0":
         argv.append("--new")
     try:
         start = ACTIVITY.stat().st_size
@@ -269,11 +314,14 @@ async def _run(sid: str, s: dict, argv: list, start: int, text: str) -> str:
     s["proc"], s["cancelled"] = proc, False
     stop = asyncio.Event()
     tailer = asyncio.create_task(tail_activity(sid, start, stop))
-    proc.stdin.write(((SCOPE_NOTE if s["started"] else "") + text).encode())
+    s["chat"] = None if WINDOW == "0" else s.get("chat")
+    lead = (SCOPE_NOTE + (history_note(s) if WINDOW == "0" else "")) if s["started"] else ""
+    proc.stdin.write((lead + text).encode())
     await proc.stdin.drain()
     proc.stdin.close()
 
     err_tail: list[str] = []
+    run_qids: list[str] = []
 
     async def pump_err():
         async for raw in proc.stderr:
@@ -285,6 +333,9 @@ async def _run(sid: str, s: dict, argv: list, start: int, text: str) -> str:
             m = re.search(r"chat: (\S+)|open Gemini session \((\S+)\)", line)
             if m and "/app/" in (m.group(1) or m.group(2)):
                 s["chat"] = m.group(1) or m.group(2)
+            q = re.search(r"\] (q\d+): ", line)
+            if q and q.group(1) not in run_qids:
+                run_qids.append(q.group(1))
             await text_update(sid, "agent_thought_chunk", line + "\n")
 
     err_task = asyncio.create_task(pump_err())
@@ -295,11 +346,14 @@ async def _run(sid: str, s: dict, argv: list, start: int, text: str) -> str:
     stop.set()
     await tailer
     s["proc"] = None
+    if WINDOW == "0":
+        await asyncio.to_thread(close_tab, s)
 
     if s["cancelled"]:
         return "cancelled"
     if code == 0:
         s["started"] = True
+        s["qids"] = ((s.get("qids") or []) + run_qids[-1:])[-HISTORY_KEEP:]
         save_session(sid)
         body = answer.strip() or "(Gemini returned an empty answer.)"
         if s.get("chat"):

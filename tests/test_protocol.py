@@ -18,8 +18,12 @@ FAKE_ASK = textwrap.dedent("""\
     # Fake ask-gemini: logs its args, writes activity for its own folder plus one path-less call.
     me=$(basename "$PWD")
     echo "[ask-gemini] args: $*" >&2
+    n=$(( $(cat "$NEON_ACP_STATE/n" 2>/dev/null || echo 0) + 1 )); mkdir -p "$NEON_ACP_STATE"; echo $n > "$NEON_ACP_STATE/n"
+    echo "[ask-gemini 00:00:00] q$n: opening a new Gemini chat for $PWD" >&2
     echo "[ask-gemini] chat: https://gemini.google.com/app/fake-$me" >&2
-    read -r q
+    q=$(cat)
+    echo "$q" > "$NEON_ACP_STATE/last-question"
+    q=$(echo "$q" | tail -n 1)
     sleep 0.3
     L="$NEON_ACP_ACTIVITY"
     echo "{\\"id\\":\\"$me-read\\",\\"tool\\":\\"read_file\\",\\"phase\\":\\"start\\",\\"args\\":{\\"path\\":\\"$PWD/x.py\\"}}" >> "$L"
@@ -76,15 +80,19 @@ class ProtocolTest(unittest.TestCase):
         fake = self.tmp / "ask-gemini"
         fake.write_text(FAKE_ASK)
         fake.chmod(0o755)
+        browser = self.tmp / "fake-browser"
+        browser.write_text('#!/bin/bash\necho "$*" >> "%s"\n' % (self.tmp / "browser.log"))
+        browser.chmod(0o755)
         (self.tmp / "a").mkdir()
         (self.tmp / "b").mkdir()
         self.env = dict(os.environ, NEON_ACP_ASK=str(fake),
                         NEON_ACP_ACTIVITY=str(self.tmp / "activity.jsonl"),
                         NEON_ACP_STATE=str(self.tmp / "state"),
-                        NEON_ACP_ACTIVE=str(self.tmp / "active"))
+                        NEON_ACP_ACTIVE=str(self.tmp / "active"),
+                        NEON_ACP_BROWSER=str(browser), NEON_ACP_CDP_PORT="1")
 
-    def start(self):
-        a = Agent(self.env)
+    def start(self, **env):
+        a = Agent(dict(self.env, **env))
         init = a.rpc("initialize", {"protocolVersion": 1})["result"]
         self.assertTrue(init["agentCapabilities"]["loadSession"])
         return a
@@ -118,7 +126,31 @@ class ProtocolTest(unittest.TestCase):
         b.close()
         thoughts = b.text("agent_thought_chunk")
         self.assertIn("--model hydrogen", thoughts)
-        self.assertNotIn("--new", thoughts)
+        self.assertIn("--window 0", thoughts)
+        self.assertIn("--new", thoughts)  # one-shot: every turn is a fresh chat...
+        sent = (self.tmp / "state" / "last-question").read_text()
+        self.assertIn("/.gemini/answers/q1.md", sent)  # ...pointed at the earlier Q&A
+        self.assertNotIn("q2.md", sent)
+
+    def test_window_mode_reuses_the_chat(self):
+        a = self.start(NEON_ACP_WINDOW="10")
+        sid = a.rpc("session/new", {"cwd": str(self.tmp / "a")})["result"]["sessionId"]
+        a.rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
+        a.rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "two"}]})
+        a.close()
+        self.assertEqual(a.text("agent_thought_chunk").count("--new"), 1)
+        self.assertNotIn("answers/", (self.tmp / "state" / "last-question").read_text())
+        self.assertFalse((self.tmp / "browser.log").exists())  # tab stays open for follow-ups
+
+    def test_tab_is_closed_after_each_turn(self):
+        a = self.start()
+        sid = a.rpc("session/new", {"cwd": str(self.tmp / "a")})["result"]["sessionId"]
+        a.rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "one"}]})
+        a.rpc("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "fail"}]})
+        a.close()
+        closes = (self.tmp / "browser.log").read_text().splitlines()
+        self.assertEqual(len(closes), 2)
+        self.assertTrue(all(c.endswith("--pin-tab tab close") for c in closes))
 
     def test_concurrent_sessions_only_see_their_own_tool_calls(self):
         seen = {}

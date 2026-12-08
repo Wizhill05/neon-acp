@@ -14,11 +14,12 @@ ACP client (T3 Code)  ──stdio/JSON-RPC──▶  neon_acp.py  ──runs─�
                                    fatypc state/activity.jsonl  ◀──  Gemini's tool calls (fatypc MCP server)
 ```
 
-- Each prompt runs `ask-gemini` in the session's folder. The first prompt opens a new Gemini chat. Follow-ups go to the same chat while its follow-up window is open (10 minutes by default).
+- Each prompt runs `ask-gemini` once in the session's folder. It opens a new Gemini chat in Chrome, and neon-acp closes that tab when the turn ends (answered, failed or cancelled), so tabs don't pile up.
+- Follow-ups open a new chat too, and the prompt lists the session's earlier question and answer files (`.gemini/questions/qN.md`, `.gemini/answers/qN.md`, up to the last 6). Gemini reads them for context. To keep one chat open for follow-ups instead, set `NEON_ACP_WINDOW` (see [Configuration](#configuration)).
 - `ask-gemini`'s progress lines appear as reasoning. The answer appears as the reply, with the Gemini chat link at the end.
 - With the small [fatypc patch](fatypc-activity-log.patch), the fatypc server logs every tool call, and neon-acp shows them as tool rows: commands, file reads, searches, and edits as diffs. Each call is matched to a session by the paths it touches, so two threads in different folders don't see each other's calls.
 - Session state is saved to disk, so follow-ups still work when the client restarts the agent process between turns (T3 Code does this). The agent supports `session/load`.
-- Cancelling a turn kills `ask-gemini`.
+- Cancelling a turn kills `ask-gemini` and closes its tab.
 - Models: `neon` (Deeper analysis, the default), `hydrogen` (Fast) and `auto` (whatever the Gemini UI has selected).
 
 ## Requirements
@@ -116,8 +117,8 @@ Do this in order, and stop and tell me if a step fails or needs something only I
 7. Smoke test. Open a thread (or delegate a task) on Gemini Neon, model "hydrogen", in a
    scratch git folder that is NOT inside the fatypc checkout. Ask it to read one file and run
    one command. Confirm the thread shows progress, tool rows and an answer with a Gemini chat
-   link. Then send a follow-up and confirm the progress says "queued for the open Gemini
-   session", which means it reused the same chat.
+   link. Then send a follow-up that refers to the first question and confirm the answer knows
+   it, and that no Gemini tabs are left open in Chrome afterwards.
 
 Report what you installed, every file you changed (with backups), and the smoke-test result.
 ```
@@ -133,13 +134,15 @@ All settings are optional environment variables:
 | `NEON_ACP_STATE` | `~/.cache/neon-acp` | Saved sessions and `proxy.log` (every method the client calls) |
 | `NEON_ACP_ACTIVE` | `~/.cache/neon-acp/active` | Markers for runs in progress, used to match tool calls to sessions |
 | `NEON_ACP_TIMEOUT` | `3600` | Seconds `ask-gemini` waits for an answer |
-| `NEON_ACP_WINDOW` | `10` | Minutes a Gemini chat keeps taking follow-ups |
+| `NEON_ACP_WINDOW` | `0` | `0`: one chat per prompt, tab closed after each turn. Above `0`: minutes one chat stays open and takes follow-ups (the tab stays open that long) |
+| `NEON_ACP_CDP_PORT` | `$GEMINI_CDP_PORT` or `9226` | Chrome's debugging port, used to close tabs |
+| `NEON_ACP_BROWSER` | `agent-browser` | Fallback for closing a tab when the chat URL isn't known yet |
 
 ## Limits
 
 - **One task per folder.** A new Gemini task in a folder closes the previous chat for that folder, so don't run two Neon threads in the same folder at once.
 - **Edits requested by agents.** T3 Code labels messages sent by another agent as not coming from the user. Gemini then often refuses to change files. Messages you type yourself work normally. For agent-driven edits, run `ask-gemini` directly.
-- **Cancel stops the waiter only.** The Gemini tab can keep working on the question after you cancel, so check the folder for late changes.
+- **Cancel may not stop Gemini.** Closing the tab usually ends the turn, but a tool call Gemini already started can still finish, so check the folder for late changes.
 - **The fatypc folder is hidden from Gemini.** Threads inside the fatypc checkout won't work.
 - **Tool calls with no path** (for example `date` run in the default folder) can only be matched when a single Neon run is active. While two runs are active, they are hidden.
 - **The activity log records tool arguments,** including up to 4,000 characters of file contents that Gemini writes. It's stored with the fatypc state, which Gemini can't read, but anyone with your user account can.
@@ -150,7 +153,7 @@ All settings are optional environment variables:
 python3 -m unittest discover -s tests
 ```
 
-The tests drive the agent over stdio with a fake `ask-gemini`, so they need no browser or network. They cover streaming, tool rows, session resume in a new process, matching tool calls in concurrent sessions, error reporting and cancel.
+The tests drive the agent over stdio with a fake `ask-gemini`, so they need no browser or network. They cover streaming, tool rows, session resume in a new process, follow-up context, tab closing, follow-up-window mode, matching tool calls in concurrent sessions, error reporting and cancel.
 
 ## License
 
