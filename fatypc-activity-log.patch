@@ -1,14 +1,8 @@
+diff --git a/server.py b/server.py
+index 9bbcad2..010a8d7 100644
 --- a/server.py
 +++ b/server.py
-@@ -19,6 +19,7 @@
- import secrets
- import signal
- import subprocess
-+import threading
- import time
- from pathlib import Path
- 
-@@ -318,16 +319,47 @@
+@@ -318,16 +318,50 @@ def safe(fn):
      @functools.wraps(fn)
      def wrapper(*args, **kwargs):
          print(f"[tool] {fn.__name__} {str(kwargs)[:120]}", flush=True)
@@ -33,6 +27,8 @@
  
 +# Activity log: one JSON line per tool call start/end, tailed by neon-acp (https://github.com/Wizhill05/neon-acp)
 +# to show the model's tool calls live in an ACP client. Lives in STATE_DIR, which the model can't see.
++import threading  # noqa: E402 (here so this patch applies whatever the imports above are)
++
 +ACTIVITY_LOG = STATE_DIR / "activity.jsonl"
 +ACTIVITY_MAX = 5 * 1024 * 1024
 +_activity_lock = threading.Lock()
@@ -48,7 +44,8 @@
 +        with _activity_lock:
 +            if ACTIVITY_LOG.exists() and ACTIVITY_LOG.stat().st_size > ACTIVITY_MAX:
 +                ACTIVITY_LOG.replace(ACTIVITY_LOG.with_suffix(".jsonl.1"))
-+            with open(ACTIVITY_LOG, "a") as f:
++            # 0600: it holds the content of every file written and every command run
++            with open(os.open(ACTIVITY_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as f:
 +                f.write(json.dumps(rec) + "\n")
 +    except OSError:
 +        pass
