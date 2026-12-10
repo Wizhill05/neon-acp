@@ -32,8 +32,10 @@ ACP client (T3 Code)  ──stdio/JSON-RPC──▶  neon_acp.py  ──runs─�
 
 ```bash
 git clone https://github.com/Wizhill05/neon-acp.git
-install -m 755 neon-acp/neon_acp.py ~/.local/bin/neon-acp
+sudo install -m 755 -o root -g root neon-acp/neon_acp.py /usr/local/bin/neon-acp
 ```
+
+Install it root-owned, like fatypc's bridge. Your ACP client runs this file outside fatypc's sandbox on every turn, and with fatypc in full mode Gemini can write to most of your home folder. A copy in `~/.local/bin` is a place where Gemini could replace the agent with its own code (fatypc makes `~/.local/bin` read-only since its security fixes, but older versions don't). Without sudo, `install -m 755 neon-acp/neon_acp.py ~/.local/bin/neon-acp` works too; only do that on a machine where you accept the risk.
 
 ### Tool rows (recommended)
 
@@ -45,7 +47,7 @@ git apply ~/neon-acp/fatypc-activity-log.patch
 ./run.sh restart        # or: systemctl --user restart fatypc
 ```
 
-The log is `state/activity.jsonl` in the fatypc folder. The model can't see that folder, and the log rotates at 5 MB. Without the patch, everything except the tool rows still works.
+The log is `state/activity.jsonl` in the fatypc folder. The model can't see that folder, the log is created mode 600 (it holds the content of every file Gemini writes and every command it runs), and it rotates at 5 MB. Without the patch, everything except the tool rows still works.
 
 If your fatypc checkout isn't at `~/fatypc`, set `NEON_ACP_ACTIVITY` to the log's full path in the agent's environment.
 
@@ -60,7 +62,7 @@ Add a provider instance to `~/.t3/userdata/settings.json`, under `providerInstan
   "enabled": true,
   "config": {
     "source": "local",
-    "commandPath": "/home/you/.local/bin/neon-acp",
+    "commandPath": "/usr/local/bin/neon-acp",
     "commandArgs": []
   }
 }
@@ -106,11 +108,11 @@ Do this in order, and stop and tell me if a step fails or needs something only I
    git apply <neon-acp>/fatypc-activity-log.patch, restart the fatypc service, and confirm
    state/activity.jsonl gets a line when a tool runs. If the checkout isn't ~/fatypc, note the
    log path for step 6.
-5. Agent. Install it with install -m 755 <neon-acp>/neon_acp.py ~/.local/bin/neon-acp and run
+5. Agent. Install it root-owned with sudo install -m 755 -o root -g root <neon-acp>/neon_acp.py /usr/local/bin/neon-acp and run
    the tests: python3 -m unittest discover -s tests (in the neon-acp folder).
 6. Register it with my ACP client. For T3 Code, back up ~/.t3/userdata/settings.json, then add
    providerInstances."gemini-neon" with driver "acpRegistry", displayName "Gemini Neon",
-   enabled true, and config {source: "local", commandPath: "<home>/.local/bin/neon-acp",
+   enabled true, and config {source: "local", commandPath: "/usr/local/bin/neon-acp",
    commandArgs: []}. If the log isn't at ~/fatypc/state/activity.jsonl, wrap the command in a
    small script that exports NEON_ACP_ACTIVITY and point commandPath at the script. For any
    other client, find its local ACP agent setting and use the same command.

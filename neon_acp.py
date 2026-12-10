@@ -65,6 +65,11 @@ def debug(msg: str) -> None:
         pass
 
 
+def valid_sid(sid) -> bool:
+    """Session ids become file names under SESS_DIR; refuse anything that could leave it."""
+    return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid) is not None
+
+
 def save_session(sid: str) -> None:
     SESS_DIR.mkdir(parents=True, exist_ok=True)
     (SESS_DIR / f"{sid}.json").write_text(json.dumps({k: sessions[sid].get(k) for k in SAVED}))
@@ -377,6 +382,8 @@ async def handle(msg: dict) -> None:
         await send({"jsonrpc": "2.0", "id": mid, **({"error": error} if error else {"result": result})})
 
     try:
+        if "sessionId" in p and not valid_sid(p["sessionId"]):
+            return await reply(error={"code": -32602, "message": "invalid sessionId"})
         if method == "initialize":
             await reply({"protocolVersion": 1,
                          "agentCapabilities": {"loadSession": True,
